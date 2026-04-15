@@ -58,58 +58,37 @@ async def blink_led():                                          # Destello el LE
 async def handle_messages(client):                              # Proceso la cola de mensajes MQTT por eventos
     async for topic, msg, retained in client.queue:             # Itero de forma asíncrona sobre mensajes nuevos
         t = topic.decode()                                      # Paso el tópico de formato bytes a string
-        m = msg.decode().strip()                                # Limpio espacios o enters de MQTTX
+        m = msg.decode()
         print(f"Recibido -> {t}: {m}")
         
-        guardar_cambios = False                                 # Bandera: asumo que no guardo hasta validar
-        
-        # Acá leo los cambios enviados (escritos) desde el MQTTX para modificar el comportamiento del circuito
+        # Acá leo los camb ios enviados (escritos) desde el MQTTX para modificar el comportamiento del circuito
         try:                                                    # Intento ejecutar la conversión y lógica
             if t.endswith("/setpoint"):                         # Si el tópico termina en...   
-                val = float(m)                                  # Paso a número con coma
-                if val >= -273.15:                              # No puede ser menor al cero absoluto
-                    cfg["setpoint"] = val                       # entonces cambio la variable determinada
-                    guardar_cambios = True                      # Habilito el guardado en flash
-                else:
-                    print("Ignorado: Setpoint debajo del cero") # Aviso por consola
+                cfg["setpoint"] = float(m)                      # entonces cambio la variable determinada
             
             elif t.endswith("/periodo"):                        
-                val = float(m)                                  
-                if val >= 1.0:                                  # Al menos 1 seg
-                    cfg["periodo"] = val                        
-                    guardar_cambios = True                      
-                else:
-                    print("Ignorado: Periodo inválido")         
+                cfg["periodo"] = float(m)                       
             
             elif t.endswith("/modo"):                           
-                if m in ["auto", "manual"]:                     # Solo auto o manual
-                    cfg["modo"] = m                             # Cambio el modo
-                    guardar_cambios = True                      
-                    if cfg["modo"] == "manual":                 # Al pasar a manual, fuerzo estado guardado
-                        if cfg["rele"] == 1:                    # Cambio según el estado previo
-                            relay.value(0)                          
-                        else:                                       
-                            relay.value(1)                                      
-                else:
-                    print("Ignorado: Modo desconocido")         
+                cfg["modo"] = m                                 
+                if cfg["modo"] == "manual":                     # Al pasar a manual, fuerzo estado guardado
+                    if cfg["rele"] == 1:                        # Cambio según el estado previo
+                        relay.value(0)                          
+                    else:                                       
+                        relay.value(1)                                      
 
             elif t.endswith("/rele"):                           
-                val = int(m)                                    
-                if val in [0, 1]:                               # Filtro binario estricto
-                    cfg["rele"] = val                           # Cambio la variable
-                    guardar_cambios = True                      
-                    if cfg["modo"] == "manual":                 # Actualizo físicamente solo si está en manual
-                        if cfg["rele"] == 1:                    # Alterno entre apagado y ecendido...
-                            relay.value(0)                          
-                        else:
-                            relay.value(1)
-                else:
-                    print("Ignorado: Estado inválido")          
+                cfg["rele"] = int(m)                            
+                if cfg["modo"] == "manual":                     # Actualizo físicamente solo si está en manual
+                    if cfg["rele"] == 1:                        # Alterno entre apagado y ecendido...
+                        relay.value(0)                          
+                    else:
+                        relay.value(1)
             
             elif t.endswith("/destello"):
-                asyncio.create_task(blink_led())                # Disparo la corrutina visual
+                asyncio.create_task(blink_led())
             
-            if guardar_cambios:                                 # Persisto cambios en flash solo si son válidos
+            if not t.endswith("/destello"):                     # Persisto cambios en flash (salvo destello)
                 save_config(cfg)                                # Escribo el JSON en la memoria no volátil
                 
         except ValueError:                                      # Capturo el error si quise convertir letras a número
