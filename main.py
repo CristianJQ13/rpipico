@@ -1,196 +1,250 @@
-# main.py
 import uasyncio as asyncio
 import machine
-import dht
-import json
 import ubinascii
-import os
+import time
+import gc
 
 from mqtt_as import MQTTClient
 from mqtt_local import config 
 
-# CONFIGURACIÓN DE PINES
-DHT_PIN = 15                                                    # Sensor
-RELAY_PIN = 16                                                  # Relay
-LED_PIN = "LED"                                                 # LED on board
+# Configuración de pines
+MIC_PIN = 26                                                    # GP26 (ADC0) -> Salida OUT del MAX9814
+BOTON_PIN = 15                                                  # GP15 -> Pulsador DISPARO (hacia GND)
+BOTON_POWER_PIN = 14                                            # GP14 -> Pulsador ON/OFF SISTEMA (hacia GND)
+LED_PIN = "LED"                                                 # LED onboard para feedback
 
-d = dht.DHT22(machine.Pin(DHT_PIN))
-relay = machine.Pin(RELAY_PIN, machine.Pin.OUT, value=1)        # Relay activo en bajo (arranca apagado)
+mic = machine.ADC(MIC_PIN)
+boton = machine.Pin(BOTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
+boton_power = machine.Pin(BOTON_POWER_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
 led = machine.Pin(LED_PIN, machine.Pin.OUT)
 
-DEVICE_ID = ubinascii.hexlify(machine.unique_id()).decode()     # ID del micro
-CONFIG_FILE = "config.json"                                     # Archivo para guardar config. en mem. no vol.
+# DEVICE_ID = ubinascii.hexlify(machine.unique_id()).decode()
+DEVICE_ID = "id_prueba"
 
-default_config = {                                              # Config. por defecto si no hay archivo
-    "setpoint": 25.0,                                           # Temp. objetivo
-    "periodo": 10.0,                                            # Intervalo de lectura de datos
-    "modo": "auto",                                             # Modo (auto o manual)
-    "rele": 0                                                   # Estado del relay
+# Config en memoria ram de valores por defecto
+cfg = {
+    "umbral_volumen": 45,                                       # 10-100%
+    "duracion_audio": 3,                                        # Segundos de grabación
+    "modo_disparo": "manual",                                   # "manual" (sólo pulsador), "auto" (sólo micrófono), "ambos" (solo para testeo)
+    "sistema_activo": True                                      # True = Activo, False = Apagado
 }
 
-# DEFINICIÓN DE FUNCIONES
-def load_config():                                              # Cargo desde JSON, si no existe, lo creo
-    try:
-        with open(CONFIG_FILE, "r") as f:
-            return json.load(f)
-    except (OSError, ValueError):                               # Si el archivo no existe o está roto
-        save_config(default_config)
-        return default_config.copy()
-
-def save_config(cfg):                                           # Guardo la config. en la flash del micro
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f)
-
-cfg = load_config()                                             # Cargo la config. al encender el micro
-
-if cfg["rele"] == 1:                                            # Aseguro sincronía del relay al iniciar
-    relay.value(0)
-else:
-    relay.value(1)
-
-# TAREAS ASÍNCRONAS
-async def blink_led():                                          # Destello el LED tras recibir la orden
-    for _ in range(15):
-        led.toggle()
-        await asyncio.sleep_ms(200)
+# Captura y procesamiento de los audios
+def capturar_buffer_audio(duracion_seg, sample_rate=8000):
+    muestras = duracion_seg * sample_rate
+    intervalo_us = int(1000000 / sample_rate)                   
+    buffer = bytearray(muestras)
+    
+    print(f"\n[AUDIO] Grabando clip ({duracion_seg}s a {sample_rate}Hz)...")
+    led.value(1)                                                
+    # Uso 8 bits de los 16 que lee el ADC
+    for i in range(muestras):
+        t_inicio = time.ticks_us()
+        buffer[i] = mic.read_u16() >> 8
+        while time.ticks_diff(time.ticks_us(), t_inicio) < intervalo_us:
+            pass
+            
     led.value(0)
+    
+    # Post-procesamiento de centrado y ganancia del audio tomado
+    for i in range(muestras):
+        val = (buffer[i] - 97) * 2 + 128
+        buffer[i] = 255 if val > 255 else (0 if val < 0 else val)
+    print("[AUDIO] Procesamiento completado.")
+    return buffer
 
-async def handle_messages(client):                              # Proceso la cola de mensajes MQTT por eventos
-    async for topic, msg, retained in client.queue:             # Itero de forma asíncrona sobre mensajes nuevos
-        t = topic.decode()                                      # Paso el tópico de formato bytes a string
-        m = msg.decode().strip()                                # Limpio espacios o enters de MQTTX
-        print(f"Recibido -> {t}: {m}")
-        
-        guardar_cambios = False                                 # Bandera: asumo que no guardo hasta validar
-        
-        # Acá leo los cambios enviados (escritos) desde el MQTTX para modificar el comportamiento del circuito
-        try:                                                    # Intento ejecutar la conversión y lógica
-            if t.endswith("/setpoint"):                         # Si el tópico termina en...   
-                val = float(m)                                  # Paso a número con coma
-                if val >= -273.15:                              # No puede ser menor al cero absoluto
-                    cfg["setpoint"] = val                       # entonces cambio la variable determinada
-                    guardar_cambios = True                      # Habilito el guardado en flash
-                else:
-                    print("Ignorado: Setpoint debajo del cero") # Aviso por consola
-            
-            elif t.endswith("/periodo"):                        
-                val = float(m)                                  
-                if val >= 1.0:                                  # Al menos 1 seg
-                    cfg["periodo"] = val                        
-                    guardar_cambios = True                      
-                else:
-                    print("Ignorado: Periodo inválido")         
-            
-            elif t.endswith("/modo"):                           
-                if m in ["auto", "manual"]:                     # Solo auto o manual
-                    cfg["modo"] = m                             # Cambio el modo
-                    guardar_cambios = True                      
-                    if cfg["modo"] == "manual":                 # Al pasar a manual, fuerzo estado guardado
-                        if cfg["rele"] == 1:                    # Cambio según el estado previo
-                            relay.value(0)                          
-                        else:                                       
-                            relay.value(1)                                      
-                else:
-                    print("Ignorado: Modo desconocido")         
+# La función para medir el ruido usa voltaje pico a pico
+# Durante 50 ms el bucle muestrea el micro para encontrar el mínimo y el máximo
+# La diferencia entre el min y el max se convierte a voltaje entre 0 y 3,3 V y mapeo a %
+def medir_nivel_ruido(ventana_ms=50):
+    min_val, max_val = 65535, 0
+    inicio = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), inicio) < ventana_ms:
+        val = mic.read_u16()
+        if val < min_val: min_val = val
+        if val > max_val: max_val = val
+    voltaje_p2p = ((max_val - min_val) / 65535.0) * 3.3
+    return min(100, int((voltaje_p2p / 2.0) * 100))
 
-            elif t.endswith("/rele"):                           
-                val = int(m)                                    
-                if val in [0, 1]:                               # Filtro binario estricto
-                    cfg["rele"] = val                           # Cambio la variable
-                    guardar_cambios = True                      
-                    if cfg["modo"] == "manual":                 # Actualizo físicamente solo si está en manual
-                        if cfg["rele"] == 1:                    # Alterno entre apagado y ecendido...
-                            relay.value(0)                          
-                        else:
-                            relay.value(1)
+# Capturo el audio y lo convierto a texto ASCII Base64. Limpio RAM para evitar consumo alto
+async def disparar_envio_audio(client):
+    try:
+        gc.collect()
+        buffer = capturar_buffer_audio(cfg["duracion_audio"])
+        b64_data = ubinascii.b2a_base64(buffer).decode().strip()
+        
+        del buffer
+        gc.collect()
+        
+        topico = f"{DEVICE_ID}/audio"
+        print(f"[MQTT] Publicando audio ({len(b64_data)} bytes Base64) -> {topico}")
+
+        for _ in range(3):
+            led.toggle()
+            await asyncio.sleep_ms(80)
+
+        await client.publish(topico, b64_data, qos=1)
+        print("[MQTT] Transmisión exitosa.")
+
+    except Exception as e:
+        print(f"[ERROR] Falló el envío de audio: {type(e).__name__} - {e}")
+    finally:
+        led.value(0)
+        gc.collect()
+
+# Esta es la tarea que corre todo el tiempo y evalua si debe o no dispararse la alarma
+async def loop_monitoreo(client):
+    grabando = False
+    contador_ruido_sostenido = 0
+    
+    while True:
+        if not cfg["sistema_activo"]:
+            await asyncio.sleep_ms(250)
+            continue
+
+        if not grabando:
+            # 1. Disparo manual por pulsador GP15
+            disparo_boton = (boton.value() == 0) and (cfg["modo_disparo"] in ["manual", "boton", "ambos"])
+            
+            # 2. Disparo automático por ruido
+            disparo_auto = False
+            if cfg["modo_disparo"] in ["auto", "ambos"]:
+                nivel = medir_nivel_ruido(ventana_ms=50)
+                if nivel >= cfg["umbral_volumen"]:
+                    contador_ruido_sostenido += 1
+                    print(f"[AUDIO] Ruido detectado: {nivel}% (Muestra {contador_ruido_sostenido}/6 - Umbral: {cfg['umbral_volumen']}%)")
                 else:
-                    print("Ignorado: Estado inválido")          
-            
-            elif t.endswith("/destello"):
-                asyncio.create_task(blink_led())                # Disparo la corrutina visual
-            
-            if guardar_cambios:                                 # Persisto cambios en flash solo si son válidos
-                save_config(cfg)                                # Escribo el JSON en la memoria no volátil
+                    if contador_ruido_sostenido > 0:
+                        contador_ruido_sostenido -= 1
                 
-        except ValueError:                                      # Capturo el error si quise convertir letras a número
-            print(f"Error: Valor inválido recibido en {t}")     # Aviso por consola para no colgar el código
+                # Requiere aprox 300ms de ruido continuo para evitar falsas alarmas por golpes secos
+                if contador_ruido_sostenido >= 6:
+                    print(f"\n[ALERTA] Ruido sostenido superó el {cfg['umbral_volumen']}%.")
+                    disparo_auto = True
+                    contador_ruido_sostenido = 0
+            
+            if disparo_boton or disparo_auto:
+                grabando = True
+                if disparo_boton:
+                    print("\n[SYS] Disparo manual por pulsador detectado.")
+                await disparar_envio_audio(client)
+                print("[SYS] Enfriamiento antirebote (5s)...")
+                await asyncio.sleep(5)
+                grabando = False
+                contador_ruido_sostenido = 0
+                
+        await asyncio.sleep_ms(50)
 
-async def manage_connection(client):                            # Maneja la reconexión y suscripciones
+# Monitoreo del botón de encendido/apagado
+async def loop_boton_power(client):
+    estado_ant = boton_power.value()
     while True:
-        await client.up.wait()                                  # Se bloquea hasta que el broker esté UP
-        client.up.clear()                                       # Bajo la bandera de entrada
-        print(f"Conectado. Mi ID es: {DEVICE_ID}")              
-        print("Suscribiendo a tópicos...")
+        estado_act = boton_power.value()
+        if estado_ant == 1 and estado_act == 0:
+            cfg["sistema_activo"] = not cfg["sistema_activo"]
+            estado_str = "ON" if cfg["sistema_activo"] else "OFF"
+            print(f"\n[PWR] Cambio físico de estado -> Sistema {estado_str}")
+            
+            try:
+                await client.publish(f"{DEVICE_ID}/estado", estado_str, qos=1, retain=True)
+            except Exception as e:
+                print(f"[ERROR] No se pudo publicar el estado: {e}")
+            
+            if cfg["sistema_activo"]:
+                for _ in range(2):
+                    led.value(1); await asyncio.sleep_ms(80); led.value(0); await asyncio.sleep_ms(80)
+            else:
+                led.value(1); await asyncio.sleep_ms(500); led.value(0)
+            
+            await asyncio.sleep(1)
+        estado_ant = estado_act
+        await asyncio.sleep_ms(50)
+
+# Tarea donde escucho la red mediante MQTT asíncrono
+async def handle_messages(client):
+    async for topic, msg, retained in client.queue:
+        t = topic.decode()
+        m = msg.decode().strip()
         
-        await client.subscribe(f"{DEVICE_ID}/setpoint", 1)      # Me suscribo a los tópicos para que el broker
-        await client.subscribe(f"{DEVICE_ID}/periodo", 1)       # me mande los mensajes del MQTTX
-        await client.subscribe(f"{DEVICE_ID}/modo", 1)
-        await client.subscribe(f"{DEVICE_ID}/rele", 1)
-        await client.subscribe(f"{DEVICE_ID}/destello", 1)
+        # Ignoro eco del propio estado si no cambia
+        if t.endswith("/estado") and retained:
+            m_low = m.lower()
+            if (m_low in ["on", "1", "true"] and cfg["sistema_activo"]) or \
+               (m_low in ["off", "0", "false"] and not cfg["sistema_activo"]):
+                continue
+            
+        print(f"[MQTT] Comando recibido -> {t.split('/')[-1].upper()}: {m}")
+        
+        try:
+            if t.endswith("/umbral"):
+                nuevo_val = max(10, min(100, int(m)))
+                if cfg["umbral_volumen"] != nuevo_val:
+                    cfg["umbral_volumen"] = nuevo_val
+                    print(f"[SYS] Nuevo umbral -> {nuevo_val}%")
+            elif t.endswith("/modo") or t.endswith("/modo_disparo"):
+                m_low = m.lower()
+                if m_low in ["manual", "boton", "auto", "ambos"]:
+                    modo_final = "manual" if m_low == "boton" else m_low
+                    if cfg["modo_disparo"] != modo_final:
+                        cfg["modo_disparo"] = modo_final
+                        print(f"[SYS] Modo -> {modo_final.upper()}")
+            elif t.endswith("/estado"):
+                m_low = m.lower()
+                if m_low in ["on", "1", "true"] and not cfg["sistema_activo"]:
+                    cfg["sistema_activo"] = True
+                    print("[PWR] Sistema ENCENDIDO remotamente.")
+                elif m_low in ["off", "0", "false"] and cfg["sistema_activo"]:
+                    cfg["sistema_activo"] = False
+                    print("[PWR] Sistema APAGADO remotamente.")
+        except ValueError:
+            print("[ERROR] Valor de comando inválido.")
 
-async def main_loop(client):                                    # Loop principal para sensores y lógica
+async def manage_connection(client):
     while True:
-        periodo = cfg["periodo"]
+        await client.up.wait()
+        client.up.clear()
+
+        estado_str = "ON" if cfg["sistema_activo"] else "OFF"
+        print(f"\n[MQTT] Conectado exitosamente | ID: {DEVICE_ID} | Estado: {estado_str} | Modo: {cfg['modo_disparo'].upper()}")
 
         try:
-            d.measure()                                         # Tomo medición del sensor
-            temp = d.temperature()                              # Guardo las mediciones sensadas
-            hum = d.humidity()
+            await client.publish(f"{DEVICE_ID}/estado", estado_str, qos=1, retain=True)
+        except Exception as e:
+            print(f"[ERROR] Falla al sincronizar estado: {e}")
 
-            if cfg["modo"] == "auto":                           # Lógica automática del termostato
-                if temp > cfg["setpoint"]:
-                    relay.value(0)                              # Encender relay (lógica inversa)
-                    if cfg["rele"] == 0:                        # Guardo en flash solo si el estado cambió
-                        cfg["rele"] = 1
-                        save_config(cfg)
-                else:
-                    relay.value(1)                              # Apagar relé (lógica inversa)
-                    if cfg["rele"] == 1:                        # Guardo en flash solo si el estado cambió
-                        cfg["rele"] = 0
-                        save_config(cfg)
-
-            payload = {                                         # Empaquetado JSON y publicación unificada en MQTTX
-                "temperatura": temp,
-                "humedad": hum,
-                "setpoint": cfg["setpoint"],
-                "periodo": periodo,
-                "modo": cfg["modo"],
-                "rele": cfg["rele"]
-            }
-            msg_json = json.dumps(payload)
-            
-            print(f"Publicando en ID {DEVICE_ID}: {msg_json}")
-            await client.publish(DEVICE_ID, msg_json, qos=0)    # QoS 0 evita cuelgues si no hay ACK
-
-        except OSError:
-            print("Error leyendo sensor DHT22")
-
-        await asyncio.sleep(periodo)                            # Vuelvo a leer todo cada t = periodo
+        # Suscripción a los tópicos de control en tiempo real
+        await client.subscribe(f"{DEVICE_ID}/umbral", 1)
+        await client.subscribe(f"{DEVICE_ID}/modo", 1)
+        await client.subscribe(f"{DEVICE_ID}/modo_disparo", 1)
+        await client.subscribe(f"{DEVICE_ID}/estado", 1)
 
 async def main(client):
-    asyncio.create_task(manage_connection(client))              # Despacho de todas las corrutinas
+    asyncio.create_task(manage_connection(client))
     asyncio.create_task(handle_messages(client))
-    asyncio.create_task(main_loop(client))
+    asyncio.create_task(loop_monitoreo(client))
+    asyncio.create_task(loop_boton_power(client))
 
-    while True:                                                 # Mantiene el cliente MQTT vivo
+    while True:
         try:
             await client.connect()
             while True:
                 await asyncio.sleep(1)
-        except OSError as e:
-            print(f"Error de conexión MQTT: {e}")
+        except OSError:
+            print("[MQTT] Intentando reconectar en 5s...")
             await asyncio.sleep(5)
 
-# CONFIGURACIÓN MQTT
-config['queue_len'] = 10                                        # Cola para evitar perder mensajes por ocupado 
-config['ssl'] = True                                            # Activo SSL
-config['subs_cb'] = lambda *_: None                             # Limpio callbacks explícitamente
-config['wifi_coro'] = lambda *_: asyncio.sleep(0)               # Ignoro el sist. de detec. de conex. a WiFi
+# Configuración MQTT
+config['queue_len'] = 10
+config['ssl'] = True
+config['port'] = 18216
+config['subs_cb'] = lambda *_: None
+config['wifi_coro'] = lambda *_: asyncio.sleep(0)
 config['connect_coro'] = lambda *_: asyncio.sleep(0)
 
 client = MQTTClient(config)
 
 try:
+    print("[SYS] Iniciando sistema...")
     asyncio.run(main(client))
 finally:
     client.close()

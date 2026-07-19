@@ -1,10 +1,11 @@
 # mqtt_local.py Local configuration for mqtt_as demo programs.
 from sys import platform, implementation
 from mqtt_as import config
-from settings import SSID, password, BROKER
+from settings import SSID, password, BROKER, PORT
 
 config['server'] = BROKER  # Change to suit
 #  config['server'] = 'test.mosquitto.org'
+config["port"] = PORT
 
 # Not needed if you're only using ESP8266
 config['ssid'] = SSID
